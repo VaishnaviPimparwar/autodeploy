@@ -1,0 +1,43 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -v
+      - run: docker build -t autodeploy .
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    env:
+      HOST: ${{ secrets.EC2_HOST }}
+      USER_NAME: ${{ secrets.EC2_USER }}
+      KEY: ${{ secrets.EC2_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/key.pem
+          chmod 600 ~/.ssh/key.pem
+          ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts
+      - name: Copy code and restart container
+        run: |
+          tar czf - app.py requirements.txt Dockerfile .dockerignore |
+            ssh -i ~/.ssh/key.pem "$USER_NAME@$HOST" "rm -rf app && mkdir app && tar xzf - -C app"
+          ssh -i ~/.ssh/key.pem "$USER_NAME@$HOST" "cd app && sudo docker build -t autodeploy . && (sudo docker rm -f autodeploy || true) && sudo docker run -d --name autodeploy --restart unless-stopped -p 80:5000 autodeploy"
+      - name: Health check
+        run: curl --fail --retry 10 --retry-delay 3 --retry-all-errors "http://$HOST/health"
