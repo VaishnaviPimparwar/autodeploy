@@ -11,12 +11,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Secret scan
+        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.0 git /repo --redact
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -r requirements-dev.txt
       - run: pytest -v
       - run: docker build -t autodeploy .
+      - name: Vulnerability scan
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.77.0 image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 autodeploy
 
   deploy:
     needs: test
@@ -34,10 +40,17 @@ jobs:
           printf '%s\n' "$KEY" > ~/.ssh/key.pem
           chmod 600 ~/.ssh/key.pem
           ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts
-      - name: Copy code and restart container
+      - name: Release new version
+        id: release
         run: |
+          ssh -i ~/.ssh/key.pem "$USER_NAME@$HOST" 'id=$(sudo docker inspect -f "{{.Image}}" autodeploy 2>/dev/null) && sudo docker tag "$id" autodeploy:previous || true'
           tar czf - app.py requirements.txt Dockerfile .dockerignore |
             ssh -i ~/.ssh/key.pem "$USER_NAME@$HOST" "rm -rf app && mkdir app && tar xzf - -C app"
           ssh -i ~/.ssh/key.pem "$USER_NAME@$HOST" "cd app && sudo docker build -t autodeploy . && (sudo docker rm -f autodeploy || true) && sudo docker run -d --name autodeploy --restart unless-stopped -p 80:5000 autodeploy"
       - name: Health check
         run: curl --fail --retry 10 --retry-delay 3 --retry-all-errors "http://$HOST/health"
+      - name: Rollback
+        if: failure() && steps.release.outcome != 'skipped'
+        run: |
+          ssh -i ~/.ssh/key.pem "$USER_NAME@$HOST" "sudo docker image inspect autodeploy:previous >/dev/null && (sudo docker rm -f autodeploy || true) && sudo docker run -d --name autodeploy --restart unless-stopped -p 80:5000 autodeploy:previous"
+          curl --fail --retry 10 --retry-delay 3 --retry-all-errors "http://$HOST/health"
